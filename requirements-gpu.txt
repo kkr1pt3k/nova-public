@@ -1,0 +1,12 @@
+# Optional, NVIDIA only: runs Nova's voice (Kokoro) on the GPU, about 3 times faster. About 1.6 GB.
+# onnxruntime-gpu replaces the plain onnxruntime that requirements.txt brings in, so in this order:
+#   pip install -r requirements.txt
+#   pip uninstall -y onnxruntime
+#   pip install --force-reinstall --no-deps -r requirements-gpu.txt
+# Whisper uses the CUDA 12 files that come with Ollama. Without any of this, both use the CPU.
+onnxruntime-gpu>=1.31
+nvidia-cudnn-cu13
+nvidia-cublas
+nvidia-cufft
+nvidia-cuda-runtime
+nvidia-nvjitlink

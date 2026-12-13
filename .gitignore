@@ -1,0 +1,14 @@
+# Allowlist: only code and docs are tracked. Personal data, models and the vault never are.
+*
+!.gitignore
+!*.py
+!README.md
+!LICENSE
+!persona.md
+!requirements.txt
+!requirements-gpu.txt
+!run.bat
+!.streamlit/
+!.streamlit/config.toml
+!voice_ui/
+!voice_ui/**

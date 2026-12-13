@@ -1,0 +1,12 @@
+streamlit>=1.40
+numpy>=2.0
+requests>=2.31
+# Voice (local)
+faster-whisper>=1.2
+piper-tts>=1.8
+# Owner tools
+cryptography>=45
+kokoro-onnx>=0.4.7
+# Bible study (setup_bible.py reads the CrossWire modules)
+pysword>=0.2.8
+ddgs==9.16.1          # web search skill (websearch.py); unused unless the owner switches it on

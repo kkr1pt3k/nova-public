@@ -1,0 +1,379 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<!-- Nova's hands-free voice control (a Streamlit component, no build step).
+     Listens continuously, detects when you start and stop talking (simple energy-based
+     voice activity detection, all in this page), sends the utterance as a 16 kHz WAV,
+     plays Nova's spoken reply, then listens again. Nothing is loaded from the internet.
+     Talk over Nova: while it speaks, clear speech louder than its own echo stops it and
+     becomes your next turn. Hey Nova mode: after 20 s of quiet the mic dozes; what it hears
+     then is sent marked "wake", and Python answers only if it starts with "Nova". -->
+<style>
+  :root { --primary: #C8932E; --text: #31333F; --muted: #808495; --bg: #FFFFFF; --soft: #F0F2F6; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: transparent; color: var(--text);
+    font-family: "Source Sans Pro", "Source Sans 3", system-ui, sans-serif; }
+  .bar { display: flex; align-items: center; gap: 14px; padding: 10px 14px;
+    background: var(--soft); border-radius: 12px; min-height: 68px; }
+  button.mic { flex: none; width: 48px; height: 48px; border-radius: 50%; border: none;
+    background: var(--primary); color: #fff; cursor: pointer; display: grid; place-items: center;
+    transition: transform .15s, box-shadow .15s; }
+  button.mic:hover { transform: scale(1.05); }
+  button.mic.live { box-shadow: 0 0 0 calc(4px + var(--level, 0) * 14px) color-mix(in srgb, var(--primary) 30%, transparent); }
+  button.mic svg { width: 22px; height: 22px; }
+  .info { flex: 1; min-width: 0; }
+  .status { font-size: 15px; font-weight: 600; }
+  .hint { font-size: 13px; color: var(--muted); margin-top: 2px; }
+  button.link { flex: none; border: 1px solid color-mix(in srgb, var(--text) 25%, transparent);
+    background: transparent; color: var(--text); border-radius: 8px; padding: 6px 10px;
+    font: inherit; font-size: 13px; cursor: pointer; }
+  button.link[hidden] { display: none; }
+  .opts { display: flex; gap: 14px; margin-top: 6px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+  .opts label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+  .opts input { accent-color: var(--primary); margin: 0; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <button class="mic" id="mic" title="Start a voice conversation" aria-label="Start a voice conversation"></button>
+  <div class="info">
+    <div class="status" id="status">Voice conversation</div>
+    <div class="hint" id="hint">Tap to start. Talk naturally; Nova answers when you pause.</div>
+    <div class="opts">
+      <label title="While Nova is talking, just start speaking to cut in. Turn off if Nova stops itself on laptop speakers."><input type="checkbox" id="optBarge"> Talk over Nova</label>
+      <label title="After 20 s of quiet the mic dozes. Say &quot;Hey Nova&quot; to wake it, no tap needed."><input type="checkbox" id="optWake"> "Hey Nova" mode</label>
+    </div>
+  </div>
+  <button class="link" id="interrupt" hidden>Interrupt</button>
+</div>
+<script>
+const MIC = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>';
+const STOP = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
+
+// ---- Streamlit component protocol (no npm needed) ----
+const send = (type, extra) => window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type }, extra), "*");
+const setValue = (value) => send("streamlit:setComponentValue", { value, dataType: "json" });
+const setHeight = () => send("streamlit:setFrameHeight", { height: document.body.scrollHeight });
+
+const $ = (id) => document.getElementById(id);
+const micBtn = $("mic"), statusEl = $("status"), hintEl = $("hint"), interruptBtn = $("interrupt");
+
+let silenceMs = 900, lastReplyId = null, firstRender = true;
+let state = "idle";            // idle | listening | hearing | thinking | speaking | dozing
+let ctx, stream, source, proc, player, thinkingTimer;
+let noise = 0.004, speechMs = 0, quietMs = 0, frames = [], preroll = [];
+
+function setState(s, status, hint) {
+  state = s;
+  statusEl.textContent = status;
+  hintEl.textContent = hint || "";
+  const live = s !== "idle";
+  micBtn.innerHTML = live ? STOP : MIC;
+  micBtn.classList.toggle("live", s === "listening" || s === "hearing");
+  micBtn.title = live ? "End voice conversation" : "Start a voice conversation";
+  micBtn.setAttribute("aria-label", micBtn.title);
+  interruptBtn.hidden = s !== "speaking";
+  setHeight();
+}
+
+// Options, remembered in this browser.
+const optBarge = $("optBarge"), optWake = $("optWake");
+const AWAKE_MS = 20000;        // Hey Nova mode: quiet this long and the mic dozes
+let dozing = false, idleMs = 0, barge = false;
+optBarge.checked = localStorage.getItem("nova_barge") !== "off";
+optWake.checked = localStorage.getItem("nova_wake") === "on";
+optBarge.addEventListener("change", () => localStorage.setItem("nova_barge", optBarge.checked ? "on" : "off"));
+optWake.addEventListener("change", () => {
+  localStorage.setItem("nova_wake", optWake.checked ? "on" : "off");
+  if (!optWake.checked && dozing) listen();
+});
+
+function listen(note) {
+  frames = []; preroll = []; speechMs = 0; quietMs = 0; idleMs = 0; dozing = false; barge = false;
+  setState("listening", "Listening…", note || "Go ahead, I'm listening.");
+}
+
+function doze() {
+  frames = []; preroll = []; speechMs = 0; quietMs = 0; dozing = true; barge = false;
+  setState("listening", "Say \u201cHey Nova\u201d", "The mic is on but dozing. Start with \u201cNova\u201d and I'll answer.");
+}
+
+// iPhone Safari: the audio context must be created AFTER the microphone is granted (made
+// before, it can hand the page pure silence, as its sample rate no longer matches the mic's)
+// and it has to be resumed, or it stays "suspended" and never processes a frame.
+let heardAnything = false, silentChecks = 0, silenceTimer, restarted = false, peak = 0;
+
+async function start() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setState("idle", "No microphone here", "This page needs the https:// address to use the mic.");
+    return;
+  }
+  setState("thinking", "Starting the mic…", "Allow the microphone if the browser asks.");
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (err) {
+    const why = err && err.name === "NotAllowedError"
+      ? "Microphone access is blocked for this site. Brave or Chrome: click the lock or mic icon in the address bar and allow the microphone. iPhone: the aA button, Website Settings. Then tap again."
+      : err && err.name === "NotFoundError" ? "No microphone found."
+      : err && err.name === "NotReadableError" ? "The mic is busy or blocked by Windows. Close other apps using it, and check Settings, Privacy, Microphone, \"Let desktop apps access your microphone\". Then tap again."
+      : "Couldn't open the mic (" + ((err && (err.name || err.message)) || "unknown error") + "). Tap to try again.";
+    stop(); setState("idle", "Microphone unavailable", why);
+    return;
+  }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  ctx = new AC();
+  try { await ctx.resume(); } catch (_) {}
+  source = ctx.createMediaStreamSource(stream);
+  proc = ctx.createScriptProcessor(2048, 1, 1);
+  proc.onaudioprocess = onFrame;
+  source.connect(proc);
+  proc.connect(ctx.destination);  // required for processing to run; we never write output
+  if (ctx.state !== "running") {
+    // Safari sometimes wants one more tap before audio may run.
+    setState("listening", "Tap once more", "Your browser needs another tap to turn the mic on.");
+    return;
+  }
+  listen();
+  watchForSilence();
+}
+
+function watchForSilence() {
+  // If the mic delivers nothing but exact zeros for 4 s, it's broken, not a quiet room.
+  heardAnything = false; silentChecks = 0; peak = 0;
+  clearInterval(silenceTimer);
+  silenceTimer = setInterval(() => {
+    if (!ctx) { clearInterval(silenceTimer); return; }
+    silentChecks++;
+    if (heardAnything) {
+      // Sound is coming in, but if it's barely above zero after 8 s, the browser is probably
+      // on the wrong or a muted microphone (common in Brave and Chrome on Windows).
+      if (silentChecks >= 8 || state === "hearing") {
+        clearInterval(silenceTimer);
+        if (state === "listening" && peak < 0.006)
+          listen("I can barely hear anything. Check which mic the browser uses: the mic icon at the right of the address bar.");
+      }
+      return;
+    }
+    if (silentChecks < 4) return;
+    clearInterval(silenceTimer);
+    if (!restarted) { restarted = true; stop(); start(); return; }   // one automatic retry
+    stop();
+    setState("idle", "The mic is sending silence",
+             "Close other apps using the mic (calls, recorders), then tap to try again.");
+  }, 1000);
+}
+
+function stop() {
+  stopPlayback();
+  clearTimeout(thinkingTimer);
+  clearInterval(silenceTimer);
+  if (proc) proc.disconnect();
+  if (source) source.disconnect();
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  if (ctx) ctx.close();
+  ctx = stream = source = proc = null;
+  micBtn.style.setProperty("--level", 0);
+  setState("idle", "Voice conversation", "Tap to start. Talk naturally; Nova answers when you pause.");
+}
+
+// ---- Voice activity detection ----
+function onFrame(e) {
+  const data = e.inputBuffer.getChannelData(0);
+  if (!heardAnything && data.some((x) => x !== 0)) heardAnything = true;
+  if (state === "speaking") { bargeCheck(data); return; }
+  if (state !== "listening" && state !== "hearing") return;  // ignore the mic while Nova thinks
+  let sum = 0;
+  for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+  const rms = Math.sqrt(sum / data.length);
+  if (rms > peak) peak = rms;
+  const frameMs = (data.length / ctx.sampleRate) * 1000;
+  const threshold = Math.max(0.012, noise * 3);
+  micBtn.style.setProperty("--level", Math.min(1, rms / (threshold * 3)));
+
+  if (state === "listening") {
+    preroll.push(new Float32Array(data));
+    if (preroll.length > 8) preroll.shift();            // ~350 ms kept so first syllables aren't cut
+    if (rms > threshold) {
+      speechMs += frameMs;
+      if (speechMs >= 120) {
+        frames = preroll.slice(); preroll = []; quietMs = 0;
+        if (dozing) setState("hearing", "Say \u201cHey Nova\u201d", "Listening for my name…");
+        else setState("hearing", "Hearing you…", "I'll answer when you pause.");
+      }
+    } else {
+      speechMs = 0;
+      noise = 0.95 * noise + 0.05 * rms;                 // track background noise while quiet
+      idleMs += frameMs;
+      if (optWake.checked && !dozing && idleMs >= AWAKE_MS) doze();
+    }
+    return;
+  }
+
+  // hearing
+  frames.push(new Float32Array(data));
+  if (rms < threshold * 0.7) quietMs += frameMs; else quietMs = 0;
+  const totalMs = frames.length * frameMs;
+  if (quietMs >= silenceMs || totalMs > 30000) finishUtterance(totalMs - quietMs);
+}
+
+function finishUtterance(spokenMs) {
+  if (spokenMs < 300) { dozing ? doze() : listen(); return; }   // a cough or click, not speech
+  const wav = encodeWav(frames, ctx.sampleRate);
+  frames = [];
+  const wake = dozing;
+  if (wake) setState("thinking", "Say \u201cHey Nova\u201d", "Checking if that was for me…");
+  else setState("thinking", "Thinking…", "Got it.");
+  sentAt = performance.now();
+  setValue({ id: Date.now(), wav, wake, barge });
+  clearTimeout(thinkingTimer);
+  thinkingTimer = setTimeout(() => { if (state === "thinking") listen("That took too long. Try again."); }, 180000);
+}
+
+// ---- Talking over Nova ----
+// The mic stays on while Nova speaks. The browser's echo cancellation removes most of Nova's
+// own voice; what's left is tracked as an echo level, and only speech clearly louder than
+// that (and than the room) for a quarter second counts as you cutting in. Python also drops
+// a cut-in that's just Nova's own words coming back.
+let echo = 0, loudMs = 0, bargePre = [], sinceSpeak = 0;
+function bargeCheck(data) {
+  bargePre.push(new Float32Array(data));
+  if (bargePre.length > 10) bargePre.shift();          // ~450 ms, so your first words are kept
+  if (!optBarge.checked) return;
+  let sum = 0;
+  for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+  const rms = Math.sqrt(sum / data.length);
+  const frameMs = (data.length / ctx.sampleRate) * 1000;
+  sinceSpeak += frameMs;
+  if (sinceSpeak < 500) { echo = Math.max(echo, rms); return; }   // first, just measure the echo
+  const bar = Math.max(0.03, noise * 5, echo * 3);
+  if (rms > bar) {
+    loudMs += frameMs;
+    if (loudMs >= 250) {
+      stopPlayback();
+      frames = bargePre.slice(); bargePre = []; quietMs = 0; speechMs = 0; loudMs = 0;
+      dozing = false; barge = true;
+      setState("hearing", "Hearing you…", "Go on, I stopped.");
+    }
+  } else {
+    loudMs = Math.max(0, loudMs - frameMs);
+    // Nova's loudest echo, fading slowly. It may only grow 5% a frame: when it jumped to each
+    // new level, the soft start of your own first word raised the bar above your voice.
+    echo = Math.max(Math.min(rms, Math.max(echo, 0.005) * 1.05), echo * 0.995);
+  }
+}
+
+function encodeWav(chunks, rate) {
+  // Join, downsample to 16 kHz mono, 16-bit PCM, base64.
+  let length = 0; for (const c of chunks) length += c.length;
+  const all = new Float32Array(length); let off = 0;
+  for (const c of chunks) { all.set(c, off); off += c.length; }
+  const ratio = rate / 16000, outLen = Math.floor(all.length / ratio);
+  const pcm = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const start = Math.floor(i * ratio), end = Math.min(all.length, Math.floor((i + 1) * ratio));
+    let s = 0; for (let j = start; j < end; j++) s += all[j];
+    const v = Math.max(-1, Math.min(1, s / Math.max(1, end - start)));
+    pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+  }
+  const buf = new ArrayBuffer(44 + pcm.length * 2), dv = new DataView(buf);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); dv.setUint32(4, 36 + pcm.length * 2, true); str(8, "WAVE"); str(12, "fmt ");
+  dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, 16000, true); dv.setUint32(28, 32000, true); dv.setUint16(32, 2, true);
+  dv.setUint16(34, 16, true); str(36, "data"); dv.setUint32(40, pcm.length * 2, true);
+  new Int16Array(buf, 44).set(pcm);
+  const bytes = new Uint8Array(buf); let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+// ---- Playing Nova's reply ----
+// Replies arrive one sentence at a time. Each sentence is queued right after the previous
+// one, and while it plays we ask Python for the next, so speech starts after the first
+// sentence is ready instead of after the whole reply.
+let playing = [], playEnd = 0, expectMore = false, moreTimer;
+let sentAt = 0, lastPlayMs = null;   // for the timing log: your turn ended -> Nova's voice starts
+
+async function enqueue(b64, more) {
+  const bin = atob(b64), bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const audio = await ctx.decodeAudioData(bytes.buffer);
+  const src = ctx.createBufferSource();
+  src.buffer = audio;
+  src.connect(ctx.destination);
+  const startAt = Math.max(ctx.currentTime + 0.05, playEnd);
+  src.start(startAt);
+  let play_ms = null;
+  if (sentAt) { play_ms = lastPlayMs = performance.now() - sentAt + (startAt - ctx.currentTime) * 1000; sentAt = 0; }
+  playEnd = startAt + audio.duration;
+  playing.push(src);
+  src.onended = () => { playing = playing.filter((s) => s !== src); if (!playing.length) caughtUp(); };
+  if (state !== "speaking") { echo = 0; loudMs = 0; bargePre = []; sinceSpeak = 0; }
+  setState("speaking", "Nova is speaking…", optBarge.checked ? "Just talk to cut in, or tap Interrupt." : "Tap Interrupt to cut in.");
+  expectMore = more;
+  clearTimeout(moreTimer);
+  if (more) setValue({ next: true, id: Date.now(), play_ms });     // fetch the next sentence now
+  else if (play_ms !== null) setValue({ played: true, id: Date.now(), play_ms });
+}
+
+function caughtUp() {
+  // Everything queued has played. Listen again, unless more is still on its way.
+  if (state !== "speaking") return;
+  if (!expectMore) { listen(); return; }
+  clearTimeout(moreTimer);
+  moreTimer = setTimeout(() => { expectMore = false; if (state === "speaking") listen(); }, 20000);
+}
+
+function stopPlayback() {
+  expectMore = false; playEnd = 0; clearTimeout(moreTimer);
+  for (const s of playing) { s.onended = null; try { s.stop(); } catch (_) {} }
+  playing = [];
+}
+
+// ---- Messages from Python ----
+window.addEventListener("message", (event) => {
+  if (event.data.type !== "streamlit:render") return;
+  const args = event.data.args || {}, theme = event.data.theme;
+  if (theme) {
+    const root = document.documentElement.style;
+    if (theme.primaryColor) root.setProperty("--primary", theme.primaryColor);
+    if (theme.textColor) root.setProperty("--text", theme.textColor);
+    if (theme.secondaryBackgroundColor) root.setProperty("--soft", theme.secondaryBackgroundColor);
+  }
+  if (args.silence_ms) silenceMs = args.silence_ms;
+  setHeight();  // Streamlit ignores heights sent before it's ready, so report on every render
+  const reply = args.reply;
+  if (firstRender) { firstRender = false; lastReplyId = reply ? reply.id : null; return; }  // never replay old audio
+  if (!reply || reply.id === lastReplyId) return;
+  lastReplyId = reply.id;
+  clearTimeout(thinkingTimer);
+  const waitingForMore = state === "speaking" && expectMore;
+  if (state !== "thinking" && !waitingForMore) return;   // ended or interrupted meanwhile
+  if (reply.ignore) { optWake.checked && dozing ? doze() : listen(); return; }  // not for Nova
+  dozing = false;
+  if (reply.audio) enqueue(reply.audio, !!reply.more).catch(() => listen());
+  else if (waitingForMore) { expectMore = false; if (!playing.length) listen(); }
+  else listen(reply.note);
+});
+
+micBtn.addEventListener("click", () => {
+  if (state === "idle") { restarted = false; start(); return; }
+  if (ctx && ctx.state !== "running") {   // the "Tap once more" case
+    ctx.resume().then(() => { listen(); watchForSilence(); }).catch(() => stop());
+    return;
+  }
+  stop();
+});
+interruptBtn.addEventListener("click", () => { stopPlayback(); listen(); });
+// Read-only state for automated tests (which feed a fake mic). Changes nothing.
+window.novaVoiceTest = { get state() { return state; }, get dozing() { return dozing; },
+  get playMs() { return lastPlayMs; }, get silenceMs() { return silenceMs; } };
+
+setState("idle", "Voice conversation", "Tap to start. Talk naturally; Nova answers when you pause.");
+send("streamlit:componentReady", { apiVersion: 1 });
+</script>
+</body>
+</html>

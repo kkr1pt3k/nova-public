@@ -1,0 +1,14 @@
+# Keep Nova private: only reachable from this laptop, no usage telemetry.
+[server]
+address = "127.0.0.1"
+headless = true
+
+[browser]
+gatherUsageStats = false
+serverAddress = "localhost"
+
+[client]
+toolbarMode = "minimal"   # hides the "Deploy" button
+
+[theme]
+primaryColor = "#C8932E"
